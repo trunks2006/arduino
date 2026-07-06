@@ -1,0 +1,11 @@
+build/
+*.elf
+*.hex
+*.eep
+*.bin
+*.o
+*.d
+*.a
+*.cache
+*.tmp
+*.log
