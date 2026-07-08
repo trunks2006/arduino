@@ -1,5 +1,19 @@
 #include <LiquidCrystal.h>
 
+/*
+  从机节点 basic_slave_node
+
+  角色：
+  1. 在 Proteus 中连接所有外设：两块 LCD、传感器、三色 LED、菜单按键。
+  2. 菜单按键只修改本地参数；按 OK 后从机把参数上报给主机。
+  3. 主机收到菜单参数后，再发回正式 LED 控制帧。
+  4. 从机只有收到 CRC 正确的主机控制帧，才执行 LED 点亮。
+
+  这样设计的原因：
+  - 提高要求 2 要体现“报文控制 LED”，所以不能按 OK 后从机直接点灯。
+  - 提高要求 3 的菜单在 Proteus 端完成，因为实际主机只有 Mega2560 和 USB 线。
+*/
+
 const byte NODE_ID = 0x02;
 const byte PEER_ID = 0x01;
 const byte SOF_1 = 0x55;
@@ -40,6 +54,10 @@ const unsigned long MENU_ACK_TIMEOUT_MS = 700;
 const unsigned long KEY_DEBOUNCE_MS = 30;
 const byte MAX_RETRIES = 2;
 
+/*
+  串口业务帧。
+  真正在串口上传输时，前面还有 55 AA 帧头，后面还有 crcLo/crcHi。
+*/
 struct Frame {
   byte dst;
   byte src;
@@ -49,6 +67,11 @@ struct Frame {
   byte payload[MAX_PAYLOAD];
 };
 
+/*
+  从机也会主动发送菜单上报帧，所以它同样需要等待主机 ACK。
+  MENU_TX_IDLE     : 没有等待 ACK 的菜单上报帧。
+  MENU_TX_WAIT_ACK : 菜单上报帧已发出，正在等主机确认。
+*/
 enum MenuTxState {
   MENU_TX_IDLE,
   MENU_TX_WAIT_ACK
@@ -103,6 +126,17 @@ void setStatus(const char *text) {
   snprintf(statusText, sizeof(statusText), "%s", text);
 }
 
+/*
+  Modbus CRC16，与主机完全相同。
+
+  重要点：
+  - 初值是 0xFFFF。
+  - 多项式反向形式是 0xA001。
+  - CRC 不覆盖 55 AA 帧头。
+  - CRC 覆盖 dst/src/seq/type/len/payload。
+
+  如果主从任意一边改了算法、范围或字节序，通信 LCD 就会显示 CRC 错误，LED 不会执行。
+*/
 uint16_t modbusCrc16(const byte *data, byte length) {
   uint16_t crc = 0xFFFF;
   for (byte i = 0; i < length; i++) {
@@ -118,6 +152,10 @@ uint16_t modbusCrc16(const byte *data, byte length) {
   return crc;
 }
 
+/*
+  把 Frame 转成参与 CRC 的连续字节。
+  顺序必须与主机一致：dst src seq type len payload...
+*/
 void writeFrameBytes(const Frame &frame, byte *buffer) {
   buffer[0] = frame.dst;
   buffer[1] = frame.src;
@@ -129,6 +167,10 @@ void writeFrameBytes(const Frame &frame, byte *buffer) {
   }
 }
 
+/*
+  发送完整串口帧。
+  CRC 低字节先发，高字节后发，这是 Modbus CRC 的常见传输顺序。
+*/
 void sendFrame(const Frame &frame) {
   byte buffer[5 + MAX_PAYLOAD];
   writeFrameBytes(frame, buffer);
@@ -142,6 +184,14 @@ void sendFrame(const Frame &frame) {
   Serial.flush();
 }
 
+/*
+  收齐一帧后做 CRC 校验。
+
+  校验通过：把 buffer 解析为 Frame，后续才允许执行业务。
+  校验失败：crcErrorCount 增加，通信 LCD 显示 CRC，直接丢弃该帧。
+
+  这就是“无差错接收”的核心：坏帧不能进入 LED 控制逻辑。
+*/
 bool fillFrameFromBuffer(const byte *buffer, byte payloadLen, Frame &frame) {
   uint16_t receivedCrc = buffer[5 + payloadLen] | ((uint16_t)buffer[6 + payloadLen] << 8);
   uint16_t calculatedCrc = modbusCrc16(buffer, 5 + payloadLen);
@@ -162,6 +212,12 @@ bool fillFrameFromBuffer(const byte *buffer, byte payloadLen, Frame &frame) {
   return true;
 }
 
+/*
+  串口接收状态机。
+
+  由于 Serial0 是字节流，接收端必须自己找帧头、读长度、等整帧收齐。
+  len 字段决定 payload 长度，所以总长度为：5 个固定字段 + payloadLen + 2 个 CRC 字节。
+*/
 bool readFrame(Frame &frame) {
   static byte state = 0;
   static byte index = 0;
@@ -220,6 +276,16 @@ bool readFrame(Frame &frame) {
   return false;
 }
 
+/*
+  发送 ACK 帧。
+
+  ACK payload 定义：
+  payload[0] = 被确认帧 seq。
+  payload[1] = 被确认帧 type。
+  payload[2] = 状态，0 表示成功，1 表示失败。
+
+  从机收到主机控制帧后，会用这个函数告诉主机“我已收到并处理”。
+*/
 void sendAck(byte seq, byte originalType, byte status) {
   Frame ack;
   ack.dst = PEER_ID;
@@ -234,6 +300,10 @@ void sendAck(byte seq, byte originalType, byte status) {
   ackSentCount++;
 }
 
+/*
+  根据当前 activeColorStart 和 activeLedCount 实际控制三色 LED。
+  例如 colorStart=0、count=2 表示从 R 开始点亮 2 个，即 R 和 G。
+*/
 void setLedOutputs(bool enabled) {
   for (byte i = 0; i < 3; i++) {
     digitalWrite(LED_PINS[i], LOW);
@@ -248,6 +318,10 @@ void setLedOutputs(bool enabled) {
   }
 }
 
+/*
+  真正执行 LED 控制命令。
+  这个函数只在收到主机 TYPE_CONTROL 且 CRC 正确后调用。
+*/
 void startLedCommand(byte colorStart, byte count, byte durationSec) {
   activeColorStart = colorStart % 3;
   activeLedCount = clampByte(count, 1, 3);
@@ -265,6 +339,10 @@ void updateLedTimer() {
   }
 }
 
+/*
+  构造菜单上报帧。
+  从机按 OK 后发送 TYPE_MENU_REPORT 给主机，payload 保存当前菜单参数。
+*/
 void buildMenuFrame(Frame &frame) {
   frame.dst = PEER_ID;
   frame.src = NODE_ID;
@@ -276,6 +354,10 @@ void buildMenuFrame(Frame &frame) {
   frame.payload[2] = menuDurationSec;
 }
 
+/*
+  开始上报菜单参数，并进入等待主机 ACK 状态。
+  如果主机没有 ACK，handleMenuSender 会负责重发。
+*/
 void startMenuReport() {
   buildMenuFrame(pendingMenuFrame);
   menuRetryCount = 0;
@@ -285,6 +367,10 @@ void startMenuReport() {
   setStatus("SEND");
 }
 
+/*
+  处理主机对菜单上报帧的 ACK。
+  只有 seq、type、status 都匹配，才认为这次菜单上报成功。
+*/
 void handleMenuAck(const Frame &frame) {
   if (menuTxState != MENU_TX_WAIT_ACK || frame.len < 3) {
     return;
@@ -297,6 +383,10 @@ void handleMenuAck(const Frame &frame) {
   }
 }
 
+/*
+  菜单上报的超时重发逻辑。
+  这和主机控制帧的 ACK 重传思路一致：等待、超时、重发、最终失败。
+*/
 void handleMenuSender() {
   if (menuTxState != MENU_TX_WAIT_ACK) {
     return;
@@ -315,6 +405,12 @@ void handleMenuSender() {
   }
 }
 
+/*
+  处理主机发来的 LED 控制帧。
+
+  readFrame 已经完成 CRC 校验，所以能进入这里的控制帧是合法帧。
+  执行 LED 后立即回 ACK，主机收到 ACK 后就不会继续重发。
+*/
 void handleControlFrame(const Frame &frame) {
   rxFrameCount++;
   lastSeq = frame.seq;
@@ -332,6 +428,10 @@ void handleControlFrame(const Frame &frame) {
   setStatus("RXOK");
 }
 
+/*
+  从机收到一帧后的业务分发。
+  dst/src 检查用于防止处理不是发给本节点的帧。
+*/
 void handleFrame(const Frame &frame) {
   if (frame.dst != NODE_ID || frame.src != PEER_ID) {
     return;
@@ -347,6 +447,13 @@ void handleFrame(const Frame &frame) {
   }
 }
 
+/*
+  按键检测。
+
+  当前硬件接法是外部上拉 + 按下接地，代码也启用了 INPUT_PULLUP。
+  因此按下时读到 LOW。
+  KEY_DEBOUNCE_MS 用于消抖，避免一次按下被识别成多次。
+*/
 bool buttonPressed(byte index) {
   byte raw = digitalRead(KEY_PINS[index]);
   unsigned long now = millis();
@@ -383,6 +490,13 @@ void changeCurrentMenuValue(int delta) {
   }
 }
 
+/*
+  菜单按键功能：
+  MODE : 在颜色、数量、时间三个菜单项之间切换。
+  UP   : 当前菜单项增加或循环。
+  DOWN : 当前菜单项减少或循环。
+  OK   : 把当前菜单参数上报给主机。
+*/
 void handleMenuButtons() {
   if (buttonPressed(0)) {
     menuItem = (menuItem + 1) % 3;
@@ -413,6 +527,13 @@ void updateSensors() {
   temperatureC = lm35Raw * (5.0 / 1023.0) * 100.0;
 }
 
+/*
+  根据颜色起点和数量生成菜单上显示的颜色组合。
+  例如：
+  - R + N1 显示 R。
+  - R + N2 显示 RG。
+  - R + N3 显示 RGB。
+*/
 void buildColorCombo(char *combo) {
   byte count = clampByte(menuLedCount, 1, 3);
   for (byte i = 0; i < count; i++) {
@@ -420,6 +541,11 @@ void buildColorCombo(char *combo) {
   }
   combo[count] = '\0';
 }
+
+/*
+  1602 LCD 一行 16 个字符。
+  每次打印前补满空格，可以清掉上一次较长文本残留的字符。
+*/
 void printLine(LiquidCrystal &targetLcd, byte row, const char *text) {
   char out[17];
   byte i = 0;
@@ -434,6 +560,11 @@ void printLine(LiquidCrystal &targetLcd, byte row, const char *text) {
   targetLcd.print(out);
 }
 
+/*
+  双 LCD 固定显示：
+  - menuLcd 显示菜单参数，不翻页。
+  - commLcd 显示通信状态、最近帧序号、ACK 数、传感器值和 CRC 错误数。
+*/
 void updateLcd() {
   unsigned long now = millis();
   if (now - lastLcdAt < LCD_PERIOD_MS) {
